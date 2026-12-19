@@ -134,19 +134,27 @@ jobs:
           set -euo pipefail
           umask 077
           exec 3>&1
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::Fase signing fallita; log riservato non pubblicato" >&3; else echo "Fase signing completata" >&3; fi; exit "$rc"' EXIT
+          stage=inizializzazione
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::Firma fallita: $stage; log riservato non pubblicato" >&3; else echo "Fase signing completata" >&3; fi; exit "$rc"' EXIT
           exec >"$RUNNER_TEMP/simula-signing.log" 2>&1
           KC="$RUNNER_TEMP/simula-signing.keychain-db"
           KCPASS="$(openssl rand -hex 24)"
+          stage=decodifica-certificato
           printf '%s' "$P12" | base64 -D > "$RUNNER_TEMP/simula.p12"
+          stage=decodifica-profilo
           printf '%s' "$PROFILE" | base64 -D > "$RUNNER_TEMP/simula.mobileprovision"
+          stage=creazione-portachiavi
           security create-keychain -p "$KCPASS" "$KC"
           security set-keychain-settings -lut 21600 "$KC"
           security unlock-keychain -p "$KCPASS" "$KC"
+          stage=importazione-P12-password
           security import "$RUNNER_TEMP/simula.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          stage=autorizzazione-firma
           security set-key-partition-list -S apple-tool:,apple: -k "$KCPASS" "$KC" >/dev/null
           security list-keychains -d user -s "$KC"
+          stage=lettura-profilo-Apple
           security cms -D -i "$RUNNER_TEMP/simula.mobileprovision" > "$RUNNER_TEMP/simula-profile.plist"
+          stage=verifica-profilo-bundle-scadenza
           python3 - "$RUNNER_TEMP/simula-profile.plist" <<'PY'
           import plistlib,sys,os,datetime
           with open(sys.argv[1],"rb") as f: p=plistlib.load(f)
@@ -156,12 +164,15 @@ jobs:
           assert not p.get("ProvisionedDevices") and not p.get("ProvisionsAllDevices") and not ent.get("get-task-allow"), "Serve un profilo App Store"
           assert p["ExpirationDate"].replace(tzinfo=datetime.timezone.utc)>datetime.datetime.now(datetime.timezone.utc), "Profilo scaduto"
           PY
+          stage=installazione-profilo
           uuid="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/simula-profile.plist")"
           for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
             mkdir -p "$dir"
             cp "$RUNNER_TEMP/simula.mobileprovision" "$dir/$uuid.mobileprovision"
           done
-          security find-identity -v -p codesigning "$KC" | grep -q "Apple Distribution"
+          stage=identita-firma
+          security find-identity -v -p codesigning "$KC" > "$RUNNER_TEMP/simula-identities.log"
+          grep -q "Apple Distribution" "$RUNNER_TEMP/simula-identities.log"
 
       - name: Configura firma e compila IPA release
         working-directory: source/flutter_app
@@ -175,6 +186,10 @@ jobs:
           exec 3>&1
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::Fase build fallita; log riservato non pubblicato" >&3; else echo "Fase build completata" >&3; fi; exit "$rc"' EXIT
           exec >"$RUNNER_TEMP/simula-build.log" 2>&1
+          if [ "$LEVELPLAY_KEY" = "2a2e75545" ] || [ "$LEVELPLAY_UNIT" = "xj6btqroen0jv0a9" ]; then
+            echo "::error::Identificativi LevelPlay iOS da verificare: possibile associazione a un altro progetto" >&3
+            exit 1
+          fi
           export APPLE_TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/simula-profile.plist")"
           export PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/simula-profile.plist")"
           ruby -rxcodeproj <<'RUBY'
