@@ -1,9 +1,6 @@
 name: SimulaEsame iOS 1.0.2 - TestFlight
 
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/ios-testflight.yml']
   workflow_dispatch:
     inputs:
       build_number:
@@ -25,12 +22,12 @@ concurrency:
 
 jobs:
   ios-release:
-    if: (inputs.confirm_free == true || (github.event_name == 'push' && github.event.head_commit.message == 'Run verified SimulaEsame iOS TestFlight build 1032338 once')) && github.ref == 'refs/heads/main' && github.repository == 'eyjyssj5/simulaesame-ios-build'
+    if: inputs.confirm_free == true && github.ref == 'refs/heads/main' && github.repository == 'eyjyssj5/simulaesame-ios-build'
     runs-on: xcode-27
     timeout-minutes: 75
     env:
       SOURCE_SHA: 44dacf1614523215c4b010156e1173f1a35cb66d
-      BUILD_NUMBER: ${{ inputs.build_number || '1032338' }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
       RELEASE_VERSION: "1.0.2"
       BUNDLE_ID: com.aivevia.simulaesame
     steps:
