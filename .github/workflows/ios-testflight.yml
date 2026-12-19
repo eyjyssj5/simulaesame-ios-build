@@ -39,7 +39,7 @@ jobs:
           PROFILE: ${{ secrets.SIMULA_IOS_PROFILE_BASE64 }}
           LEVELPLAY_KEY: ${{ secrets.SIMULA_LEVELPLAY_IOS_APP_KEY }}
           LEVELPLAY_UNIT: ${{ secrets.SIMULA_LEVELPLAY_IOS_REWARDED }}
-          SOURCE_TOKEN: ${{ secrets.SIMULA_SOURCE_TOKEN }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SIMULA_SOURCE_DEPLOY_KEY }}
           SOURCE_REPOSITORY: ${{ secrets.SIMULA_SOURCE_REPOSITORY }}
           ASC_KEY_ID: ${{ secrets.SIMULA_ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.SIMULA_ASC_ISSUER_ID }}
@@ -50,7 +50,7 @@ jobs:
           test -n "$P12" && test -n "$P12_PASSWORD" && test -n "$PROFILE" || { echo "::error::Mancano i secret di firma Apple SimulaEsame"; exit 1; }
           [[ "$LEVELPLAY_KEY" =~ ^[A-Za-z0-9]{1,64}$ ]] && [[ "$LEVELPLAY_UNIT" =~ ^[A-Za-z0-9]{1,64}$ ]] || { echo "::error::Mancano gli identificativi LevelPlay iOS originali"; exit 1; }
           test -n "$ASC_KEY_ID" && test -n "$ASC_ISSUER_ID" && test -n "$ASC_KEY" || { echo "::error::Mancano i secret App Store Connect"; exit 1; }
-          test -n "$SOURCE_TOKEN" && [[ "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::Mancano i secret di accesso ai sorgenti privati"; exit 1; }
+          test -n "$SOURCE_DEPLOY_KEY" && [[ "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::Mancano i secret di accesso ai sorgenti privati"; exit 1; }
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           test "${sdk%%.*}" -ge 27
@@ -58,7 +58,7 @@ jobs:
       - name: Recupera sorgenti privati verificati
         shell: bash
         env:
-          SOURCE_TOKEN: ${{ secrets.SIMULA_SOURCE_TOKEN }}
+          SOURCE_DEPLOY_KEY: ${{ secrets.SIMULA_SOURCE_DEPLOY_KEY }}
           SOURCE_REPOSITORY: ${{ secrets.SIMULA_SOURCE_REPOSITORY }}
         run: |
           set -euo pipefail
@@ -66,29 +66,26 @@ jobs:
           exec 3>&1
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::Fase checkout fallita; log riservato non pubblicato" >&3; else echo "Fase checkout completata" >&3; fi; exit "$rc"' EXIT
           exec >"$RUNNER_TEMP/simula-checkout.log" 2>&1
+          key="$RUNNER_TEMP/simula-deploy-key"
+          hosts="$RUNNER_TEMP/simula-known-hosts"
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" | tr -d '\r' > "$key"
+          chmod 600 "$key"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
           export GIT_TERMINAL_PROMPT=0
-          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --header "Authorization: Bearer $SOURCE_TOKEN" --header 'Accept: application/vnd.github+json' "https://api.github.com/repos/$SOURCE_REPOSITORY/commits/$SOURCE_SHA")"
-          if [ "$status" != 200 ]; then
-            case "$status" in
-              401) echo "::error::Token sorgenti non valido o scaduto (HTTP 401)" >&3 ;;
-              403) echo "::error::Token sorgenti senza accesso sufficiente (HTTP 403)" >&3 ;;
-              404) echo "::error::Repository o commit non accessibile al token (HTTP 404). Verificare repository selezionato e Contents: Read-only" >&3 ;;
-              *) echo "::error::Verifica accesso GitHub fallita (HTTP $status)" >&3 ;;
-            esac
-            exit 1
-          fi
-          echo "Accesso al commit privato verificato" >&3
-          auth="$(printf '%s' "x-access-token:$SOURCE_TOKEN" | base64 | tr -d '\n')"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
+          ssh-keygen -y -P '' -f "$key" >/dev/null || { echo "::error::Chiave SSH privata non valida o protetta da password" >&3; exit 1; }
           git init source
-          git -C source remote add origin "https://github.com/$SOURCE_REPOSITORY.git"
-          if ! git -C source -c credential.helper= -c "http.extraHeader=Authorization: Basic $auth" fetch --depth 1 origin "$SOURCE_SHA"; then
-            echo "::error::Accesso API valido, ma il recupero Git del commit non e riuscito" >&3
+          git -C source remote add origin "git@github.com:$SOURCE_REPOSITORY.git"
+          if ! git -C source ls-remote origin >/dev/null; then
+            echo "::error::Accesso SSH negato: verificare la deploy key in sola lettura sul repository privato" >&3
             exit 1
           fi
-          unset auth
+          echo "Accesso SSH al repository privato verificato" >&3
+          git -C source fetch --depth 1 origin "$SOURCE_SHA" || { echo "::error::Accesso SSH valido, ma recupero commit fallito" >&3; exit 1; }
           git -C source checkout --detach FETCH_HEAD
           test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
           git -C source remote remove origin
+          rm -f "$key" "$hosts"
 
       - name: Installa Flutter ufficiale
         shell: bash
@@ -248,5 +245,5 @@ jobs:
           if [ -n "$ASC_KEY_ID" ]; then
             rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
           fi
-          rm -f "$RUNNER_TEMP/simula.p12" "$RUNNER_TEMP/simula.mobileprovision" "$RUNNER_TEMP/simula-profile.plist" "$RUNNER_TEMP/SimulaExportOptions.plist" "$RUNNER_TEMP/simula-askpass" "$RUNNER_TEMP"/simula-*.log
+          rm -f "$RUNNER_TEMP/simula.p12" "$RUNNER_TEMP/simula.mobileprovision" "$RUNNER_TEMP/simula-profile.plist" "$RUNNER_TEMP/SimulaExportOptions.plist" "$RUNNER_TEMP/simula-askpass" "$RUNNER_TEMP/simula-deploy-key" "$RUNNER_TEMP/simula-known-hosts" "$RUNNER_TEMP"/simula-*.log
           rm -rf "$GITHUB_WORKSPACE/source" "$GITHUB_WORKSPACE/output"
