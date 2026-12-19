@@ -55,14 +55,6 @@ jobs:
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           test "${sdk%%.*}" -ge 27
 
-      - name: Installa Flutter ufficiale
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/flutter/bin/flutter" --version
-
       - name: Recupera sorgenti privati verificati
         shell: bash
         env:
@@ -74,23 +66,37 @@ jobs:
           exec 3>&1
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::Fase checkout fallita; log riservato non pubblicato" >&3; else echo "Fase checkout completata" >&3; fi; exit "$rc"' EXIT
           exec >"$RUNNER_TEMP/simula-checkout.log" 2>&1
-          askpass="$RUNNER_TEMP/simula-askpass"
-          cat >"$askpass" <<'SH'
-          #!/bin/sh
-          case "$1" in
-            *Username*) printf '%s\n' x-access-token ;;
-            *) printf '%s\n' "$SOURCE_TOKEN" ;;
-          esac
-          SH
-          chmod 700 "$askpass"
-          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          export GIT_TERMINAL_PROMPT=0
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --header "Authorization: Bearer $SOURCE_TOKEN" --header 'Accept: application/vnd.github+json' "https://api.github.com/repos/$SOURCE_REPOSITORY/commits/$SOURCE_SHA")"
+          if [ "$status" != 200 ]; then
+            case "$status" in
+              401) echo "::error::Token sorgenti non valido o scaduto (HTTP 401)" >&3 ;;
+              403) echo "::error::Token sorgenti senza accesso sufficiente (HTTP 403)" >&3 ;;
+              404) echo "::error::Repository o commit non accessibile al token (HTTP 404). Verificare repository selezionato e Contents: Read-only" >&3 ;;
+              *) echo "::error::Verifica accesso GitHub fallita (HTTP $status)" >&3 ;;
+            esac
+            exit 1
+          fi
+          echo "Accesso al commit privato verificato" >&3
+          auth="$(printf '%s' "x-access-token:$SOURCE_TOKEN" | base64 | tr -d '\n')"
           git init source
           git -C source remote add origin "https://github.com/$SOURCE_REPOSITORY.git"
-          git -C source -c credential.helper= fetch --depth 1 origin "$SOURCE_SHA"
+          if ! git -C source -c credential.helper= -c "http.extraHeader=Authorization: Basic $auth" fetch --depth 1 origin "$SOURCE_SHA"; then
+            echo "::error::Accesso API valido, ma il recupero Git del commit non e riuscito" >&3
+            exit 1
+          fi
+          unset auth
           git -C source checkout --detach FETCH_HEAD
           test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
           git -C source remote remove origin
-          rm -f "$askpass"
+
+      - name: Installa Flutter ufficiale
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 3.47.9 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
 
       - name: Verifica archivio quiz e prepara progetto iOS
         working-directory: source/flutter_app
